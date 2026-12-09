@@ -1,6 +1,6 @@
 --[[
   @description NutNotes - REAPER Subtitle & Dubbing Assistant (ASS & SRT)
-  @version 0.5.1-beta
+  @version 0.5.4-beta
   @author NutNotes Community
   @provides [main] NutNotes.lua
   @requires ReaImGui
@@ -180,13 +180,59 @@ local function cleanup()
       reaper.RefreshToolbar2(action_section_id, action_cmd_id)
     end
   end
-  if state and state.subtitles and #state.subtitles > 0 then
-    state.save_to_project(state.last_proj)
+  if state then
+    if state._save_project_pending_until then
+      local target = state._save_project_target_proj or state.last_proj
+      state._save_project_pending_until = nil
+      state._save_project_target_proj = nil
+      if target and state.is_project_valid and state.is_project_valid(target) then
+        state.save_to_project(target)
+      end
+    elseif state.subtitles and #state.subtitles > 0 then
+      state.save_to_project(state.last_proj)
+    end
   end
 end
 
 if reaper and reaper.atexit then
   reaper.atexit(cleanup)
+end
+
+-- Capture currently focused OS window before ImGui windows appear (e.g. REAPER evaluation/license dialog)
+local startup_fg_hwnd = (reaper and reaper.JS_Window_GetForeground) and reaper.JS_Window_GetForeground() or nil
+local startup_frames = 0
+local startup_focus_restored = false
+state._startup_no_focus = true
+
+local function restore_startup_focus()
+  if not reaper then return end
+  -- 1. Explicitly check for REAPER evaluation / license dialog so its countdown timer keeps running
+  if reaper.JS_Window_FindTop then
+    local nag_titles = { "REAPER License", "Still Evaluating", "About REAPER" }
+    for _, t in ipairs(nag_titles) do
+      local nag = reaper.JS_Window_FindTop(t, false)
+      if nag then
+        if reaper.JS_Window_SetForeground then pcall(reaper.JS_Window_SetForeground, nag) end
+        if reaper.JS_Window_SetFocus then pcall(reaper.JS_Window_SetFocus, nag) end
+        return
+      end
+    end
+  end
+
+  -- 2. Otherwise restore the window that had foreground focus before NutNotes launched (if not NutNotes itself)
+  if startup_fg_hwnd and reaper.JS_Window_IsWindow and reaper.JS_Window_IsWindow(startup_fg_hwnd) then
+    local title = (reaper.JS_Window_GetTitle and reaper.JS_Window_GetTitle(startup_fg_hwnd)) or ""
+    if not title:find("NutNotes", 1, true) then
+      if reaper.JS_Window_SetForeground then pcall(reaper.JS_Window_SetForeground, startup_fg_hwnd) end
+      if reaper.JS_Window_SetFocus then pcall(reaper.JS_Window_SetFocus, startup_fg_hwnd) end
+      return
+    end
+  end
+
+  -- 3. Fallback: return focus to REAPER main/arrange window
+  if actions and actions.return_focus_to_reaper then
+    actions.return_focus_to_reaper()
+  end
 end
 
 -- Create ImGui context with docking support
@@ -204,7 +250,6 @@ local ctx = ImGui.CreateContext('NutNotes', config_flags)
 state.load_from_project()
 state.init_undo_tracking()
 actions.init_timeline_sync(state)
-actions.return_focus_to_reaper()
 
 -- Pre-initialize fonts and assets before starting frame loop
 local watermark = require('watermark')
@@ -329,6 +374,16 @@ local function loop()
   -- Draw floating timer overlay window if enabled (NoDocking / follows TopMost)
   if state.timer_overlay_enabled and overlay and overlay.draw_timer then
     overlay.draw_timer(ctx, state, ImGui)
+  end
+
+  -- Restore focus after initial ImGui windows have appeared (so REAPER license dialog timer isn't paused)
+  if not startup_focus_restored then
+    startup_frames = startup_frames + 1
+    if startup_frames >= 3 then
+      startup_focus_restored = true
+      state._startup_no_focus = false
+      restore_startup_focus()
+    end
   end
 
   if running then

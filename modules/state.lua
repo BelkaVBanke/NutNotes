@@ -7,9 +7,12 @@ local colors = require('colors')
 local parser = require('parser')
 
 local state = {
-  version = "0.5.1-beta",
+  version = "0.5.4-beta",
   -- Project identifier tracker
   last_proj = nil,
+  last_projfn = nil,
+  last_proj_uid = nil,
+  last_proj_key = nil,
 
   -- Subtitles data
   filepath = nil,
@@ -88,15 +91,21 @@ local state = {
   overlay_bg_color = { 0.0, 0.0, 0.0, 0.75 },
   overlay_text_color = { 1.0, 1.0, 1.0, 1.0 },
   overlay_auto_fit = true,
+  overlay_font_family = "sans-serif", -- Font family for hardsub overlay
   overlay_font_scale = 1.0,
   overlay_font_size = 24.0, -- Base font size for overlay lines (px)
   overlay_actor_font_size = 18.0, -- Dedicated font size for actor badge in overlay (px)
   overlay_next_font_size = 16.0, -- Dedicated font size for next subtitle preview in overlay (px)
+  overlay_next_gap_ratio = 0.0, -- Vertical gap from progress bar to next subtitle (in multiples of next line height, 0.0 to 2.0)
+  overlay_next_dim = 0.42, -- Dimming factor for next subtitle preview (0.0 = 0% dim / full brightness, 0.9 = 90% dim)
   overlay_show_actor = true,
   overlay_actor_position = "top", -- Actor badge position in overlay: "top" (сверху) or "left" (слева)
   overlay_actor_left_layout = "grid", -- Layout when actor is on the left: "line" (строка [Актер] Текст) or "grid" (сетка: актеры слева, текст по центру)
   overlay_actor_gap = 12.0, -- Gap between actor column and text column in left grid mode (px)
-  overlay_outline = true,
+  overlay_outline = false,
+  overlay_outline_thickness = 1.5, -- Text outline thickness in overlay (px)
+  overlay_outline_color = { 0.0, 0.0, 0.0 }, -- Text outline RGB color
+  overlay_outline_alpha = 1.0, -- Text outline opacity (0.0 to 1.0)
   overlay_align = 1, -- 0: Left, 1: Center, 2: Right
   overlay_show_next_preview = true, -- Preview next line below progress bar
   overlay_hide_progress = false, -- If true, hide speech progress bar / countdown in overlay
@@ -1425,15 +1434,21 @@ function state.get_settings_table()
     overlay_bg_color = state.overlay_bg_color,
     overlay_text_color = state.overlay_text_color,
     overlay_auto_fit = state.overlay_auto_fit,
+    overlay_font_family = state.overlay_font_family,
     overlay_font_scale = state.overlay_font_scale,
     overlay_font_size = state.overlay_font_size,
     overlay_actor_font_size = state.overlay_actor_font_size,
     overlay_next_font_size = state.overlay_next_font_size,
+    overlay_next_gap_ratio = state.overlay_next_gap_ratio,
+    overlay_next_dim = state.overlay_next_dim,
     overlay_show_actor = state.overlay_show_actor,
     overlay_actor_position = state.overlay_actor_position,
     overlay_actor_left_layout = state.overlay_actor_left_layout,
     overlay_actor_gap = state.overlay_actor_gap,
     overlay_outline = state.overlay_outline,
+    overlay_outline_thickness = state.overlay_outline_thickness,
+    overlay_outline_color = state.overlay_outline_color,
+    overlay_outline_alpha = state.overlay_outline_alpha,
     overlay_align = state.overlay_align,
     overlay_show_next_preview = state.overlay_show_next_preview,
     overlay_hide_progress = state.overlay_hide_progress,
@@ -1536,15 +1551,24 @@ function state.apply_settings_table(s)
   if s.overlay_bg_color then state.overlay_bg_color = s.overlay_bg_color end
   if s.overlay_text_color then state.overlay_text_color = s.overlay_text_color end
   if s.overlay_auto_fit ~= nil then state.overlay_auto_fit = s.overlay_auto_fit end
+  if s.overlay_font_family ~= nil then state.overlay_font_family = s.overlay_font_family end
   if s.overlay_font_scale ~= nil then state.overlay_font_scale = s.overlay_font_scale end
   if s.overlay_font_size ~= nil then state.overlay_font_size = s.overlay_font_size end
   if s.overlay_actor_font_size ~= nil then state.overlay_actor_font_size = s.overlay_actor_font_size end
   if s.overlay_next_font_size ~= nil then state.overlay_next_font_size = s.overlay_next_font_size end
+  if s.overlay_next_gap_ratio ~= nil then state.overlay_next_gap_ratio = s.overlay_next_gap_ratio end
+  if s.overlay_next_dim ~= nil then state.overlay_next_dim = s.overlay_next_dim end
   if s.overlay_show_actor ~= nil then state.overlay_show_actor = s.overlay_show_actor end
   if s.overlay_actor_position ~= nil then state.overlay_actor_position = s.overlay_actor_position end
   if s.overlay_actor_left_layout ~= nil then state.overlay_actor_left_layout = s.overlay_actor_left_layout end
   if s.overlay_actor_gap ~= nil then state.overlay_actor_gap = s.overlay_actor_gap end
-  if s.overlay_outline ~= nil then state.overlay_outline = s.overlay_outline end
+  -- Only restore overlay_outline from configs saved with the outline feature (older versions saved unused overlay_outline = true)
+  if s.overlay_outline ~= nil and s.overlay_outline_thickness ~= nil then
+    state.overlay_outline = s.overlay_outline
+  end
+  if s.overlay_outline_thickness ~= nil then state.overlay_outline_thickness = s.overlay_outline_thickness end
+  if s.overlay_outline_color ~= nil then state.overlay_outline_color = s.overlay_outline_color end
+  if s.overlay_outline_alpha ~= nil then state.overlay_outline_alpha = s.overlay_outline_alpha end
   if s.overlay_align ~= nil then state.overlay_align = s.overlay_align end
   if s.overlay_show_next_preview ~= nil then state.overlay_show_next_preview = s.overlay_show_next_preview end
   if s.overlay_hide_progress ~= nil then state.overlay_hide_progress = s.overlay_hide_progress end
@@ -1608,6 +1632,52 @@ function state.load_global_settings()
   end
 end
 
+-- Project UID helpers: uniquely identify each project instance in REAPER RAM / .rpp
+local _uid_counter = 0
+function state.generate_proj_uid()
+  _uid_counter = _uid_counter + 1
+  local t = (reaper and reaper.time_precise and reaper.time_precise()) or os.clock()
+  return string.format("nn_%d_%d_%d", math.floor(t * 1000000), _uid_counter, math.random(100000, 999999))
+end
+
+function state.get_project_uid(proj)
+  if not reaper or not reaper.GetProjExtState or not proj then return "" end
+  local ok, _, uid = pcall(reaper.GetProjExtState, proj, EXT_SECTION, "PROJ_UID")
+  if ok and uid and #uid > 0 then return uid end
+  return ""
+end
+
+function state.ensure_project_uid(proj)
+  if not proj or not state.is_project_valid(proj) then return "" end
+  local uid = state.get_project_uid(proj)
+  if uid and #uid > 0 then return uid end
+  uid = state.generate_proj_uid()
+  if reaper and reaper.SetProjExtState then
+    pcall(reaper.SetProjExtState, proj, EXT_SECTION, "PROJ_UID", uid)
+  end
+  return uid
+end
+
+-- Strip computed/cached fields from subtitles before serializing to .rpp ProjExtState
+local function strip_subtitles_for_save(subs)
+  local out = {}
+  if not subs then return out end
+  for i = 1, #subs do
+    local s = subs[i]
+    local item = {
+      start_time = s.start_time,
+      end_time = s.end_time,
+      actor = s.actor,
+      text = s.text,
+    }
+    if s.actors then item.actors = s.actors end
+    if s.style then item.style = s.style end
+    if s.layer then item.layer = s.layer end
+    out[i] = item
+  end
+  return out
+end
+
 -- Save current state to REAPER active project
 function state.save_to_project(target_proj)
   if not reaper or not reaper.SetProjExtState then return false end
@@ -1615,9 +1685,23 @@ function state.save_to_project(target_proj)
   local proj = target_proj or cur_proj
   if not proj or not state.is_project_valid(proj) then return false end
 
-  -- Safety guard: never save if project has no subtitles and no file was ever loaded
-  if not state.subtitles and not state.filename and not state.filepath then
+  -- Check if project previously had saved metadata (so clearing all subtitles also persists)
+  local had_meta = false
+  if reaper.GetProjExtState then
+    local ok_m, _, m_res = pcall(reaper.GetProjExtState, proj, EXT_SECTION, "META")
+    if ok_m and m_res and #m_res > 0 then had_meta = true end
+  end
+
+  -- Safety guard: never save if project has no subtitles, no file was ever loaded, and had no prior state
+  if (not state.subtitles or #state.subtitles == 0) and not state.filename and not state.filepath and not had_meta then
     return false
+  end
+
+  -- Ensure stable PROJ_UID on the saved project
+  local uid = state.ensure_project_uid(proj)
+  if proj == cur_proj and uid and #uid > 0 then
+    state.last_proj_uid = uid
+    state.last_proj_key = uid
   end
 
   local meta = {
@@ -1628,8 +1712,8 @@ function state.save_to_project(target_proj)
   }
   pcall(reaper.SetProjExtState, proj, EXT_SECTION, "META", json.encode(meta))
 
-  -- Subtitles
-  pcall(reaper.SetProjExtState, proj, EXT_SECTION, "SUBTITLES", json.encode(state.subtitles or {}))
+  -- Subtitles (stripped of computed cache fields to keep .rpp compact and fast)
+  pcall(reaper.SetProjExtState, proj, EXT_SECTION, "SUBTITLES", json.encode(strip_subtitles_for_save(state.subtitles)))
 
   -- Actors & Palette
   local actors_save = {
@@ -1658,9 +1742,18 @@ function state.load_from_project(target_proj)
   state.load_global_settings()
 
   if not reaper or not reaper.GetProjExtState then return false end
-  local cur_proj = (reaper.EnumProjects and reaper.EnumProjects(-1))
+  local cur_proj, cur_projfn = (reaper.EnumProjects and reaper.EnumProjects(-1))
   local proj = target_proj or cur_proj
   if not proj or not state.is_project_valid(proj) then return false end
+
+  -- Track project identity so check_project_changed stays in sync
+  local uid = state.ensure_project_uid(proj)
+  if proj == cur_proj then
+    state.last_proj = cur_proj
+    state.last_projfn = cur_projfn
+    state.last_proj_uid = uid
+    state.last_proj_key = uid
+  end
 
   local meta_str
   local p_ok, _, res = pcall(reaper.GetProjExtState, proj, EXT_SECTION, "META")
@@ -1833,7 +1926,7 @@ function state.load_file(filepath)
   return true
 end
 
--- Detect if active project changed (e.g. project tab switch or Recent/Open project in current tab)
+-- Detect if active project changed (e.g. project tab switch or Recent/Open/New project in current tab)
 function state.check_project_changed(actions)
   if not reaper or not reaper.EnumProjects then return false end
   local cur_proj, cur_projfn = reaper.EnumProjects(-1)
@@ -1841,63 +1934,97 @@ function state.check_project_changed(actions)
 
   -- First run initialization
   if state.last_proj == nil then
+    local cur_uid = state.ensure_project_uid(cur_proj)
     state.last_proj = cur_proj
     state.last_projfn = cur_projfn
-    state.last_proj_key = tostring(cur_proj)
+    state.last_proj_uid = cur_uid
+    state.last_proj_key = cur_uid
     state._projects_cache = state._projects_cache or {}
     return false
   end
 
-  -- If same project pointer, check if project was replaced in same tab (File -> Open / Recent)
+  -- If same project pointer, check if project was replaced in same tab (File -> Open / New / Recent / Startup load)
   if cur_proj == state.last_proj then
-    if cur_projfn ~= state.last_projfn then
-      local was_opened_file = (state.last_projfn and #state.last_projfn > 0)
-      state.last_projfn = cur_projfn
-      if was_opened_file and cur_projfn and #cur_projfn > 0 then
-        -- User opened a different project file in the same tab: reload project subtitles & reset sync
-        state.load_from_project(cur_proj)
-        state.undo_history = {}
-        state.current_step_id = nil
-        state.next_step_id = nil
-        state.init_undo_tracking()
-        if actions and actions.timeline_sync then
-          actions.timeline_sync.streaming_center = nil
-          if actions.init_timeline_sync then actions.init_timeline_sync(state) end
-          if actions.sync_filter_to_timeline then actions.sync_filter_to_timeline(state) end
-        end
-        return true
+    local cur_uid = state.get_project_uid(cur_proj)
+    if cur_uid == "" or cur_uid ~= state.last_proj_uid then
+      -- Project in current tab was genuinely replaced (not Save As)!
+      -- Cancel any stale pending debounced save so old subtitles never overwrite the newly opened project
+      state._save_project_pending_until = nil
+      state._save_project_target_proj = nil
+
+      -- Clear stale cache entry for previous project UID if any
+      if state._projects_cache and state.last_proj_uid then
+        state._projects_cache[state.last_proj_uid] = nil
       end
+
+      -- Reset timeline sync states before loading new project
+      if not actions then
+        local ok_act, act_mod = pcall(require, 'actions')
+        if ok_act then actions = act_mod end
+      end
+      if actions and actions.timeline_sync then
+        actions.timeline_sync.is_syncing = false
+        actions.timeline_sync.drag_active = false
+        actions.timeline_sync.sub_map = nil
+        actions.timeline_sync.last_change_count = nil
+        actions.timeline_sync.last_rgn_count = nil
+        actions.timeline_sync.streaming_center = nil
+      end
+
+      state.load_from_project(cur_proj)
+      state.row_heights = {}
+      state.undo_stack = {}
+      state.undo_history = {}
+      state.current_step_id = nil
+      state.next_step_id = nil
+      state.active_sub_idx = nil
+      state.user_selected_row_idx = nil
+      state.selected_real_sub_idx = nil
+      state.need_calc_scroll_target = true
+      state.init_undo_tracking()
+
+      if actions then
+        if actions.init_timeline_sync then actions.init_timeline_sync(state) end
+        if actions.sync_filter_to_timeline then actions.sync_filter_to_timeline(state) end
+      end
+      return true
+    end
+
+    -- Same PROJ_UID: if filename changed, user performed Save / Save As -> just track new filename
+    if cur_projfn ~= state.last_projfn then
+      state.last_projfn = cur_projfn
     end
     return false
   end
 
   -- REAL TAB SWITCH DETECTED:
   local prev_proj = state.last_proj
-  local prev_key = state.last_proj_key or tostring(prev_proj)
+  local prev_uid = state.last_proj_uid or state.last_proj_key or tostring(prev_proj)
   local prev_is_alive = state.is_project_valid(prev_proj)
 
   if prev_is_alive then
-    -- 1. Flush any pending save for previous project immediately to prev_proj
+    -- 1. Flush any pending save or persist current state immediately to prev_proj
     if state._save_project_pending_until then
       state._save_project_pending_until = nil
       state._save_project_target_proj = nil
       state.save_to_project(prev_proj)
-    elseif state.subtitles and #state.subtitles > 0 then
+    else
       state.save_to_project(prev_proj)
     end
 
-    -- 2. Cache in-memory working state of previous project tab
+    -- 2. Cache isolated deep copies of previous project tab working state (keyed by PROJ_UID)
     state._projects_cache = state._projects_cache or {}
-    state._projects_cache[prev_key] = {
+    state._projects_cache[prev_uid] = {
       _proj_ptr = prev_proj,
-      subtitles = state.subtitles,
+      _proj_uid = prev_uid,
+      subtitles = deep_copy_subtitles(state.subtitles),
       filepath = state.filepath,
       filename = state.filename,
       format = state.format,
-      actors = state.actors,
-      actor_counts = state.actor_counts,
-      actor_palette = state.actor_palette,
-      selected_actors = state.selected_actors,
+      actors = deep_copy_table(state.actors or {}),
+      actor_counts = deep_copy_table(state.actor_counts or {}),
+      actor_palette = deep_copy_table(state.actor_palette or {}),
+      selected_actors = deep_copy_table(state.selected_actors or {}),
       undo_history = state.undo_history,
       current_step_id = state.current_step_id,
       next_step_id = state.next_step_id,
@@ -1910,14 +2037,14 @@ function state.check_project_changed(actions)
 
     -- Clean up cache entry for the closed project
     if state._projects_cache then
-      state._projects_cache[prev_key] = nil
+      state._projects_cache[prev_uid] = nil
     end
   end
 
-  -- Prune cache of any dead project pointers
+  -- Prune cache of any dead or replaced project pointers
   if state._projects_cache then
     for k, c in pairs(state._projects_cache) do
-      if c._proj_ptr and not state.is_project_valid(c._proj_ptr) then
+      if (not c._proj_ptr) or (not state.is_project_valid(c._proj_ptr)) or (state.get_project_uid(c._proj_ptr) ~= k) then
         state._projects_cache[k] = nil
       end
     end
@@ -1937,23 +2064,29 @@ function state.check_project_changed(actions)
     actions.timeline_sync.streaming_center = nil
   end
 
-  -- 4. Switch active project pointers
+  -- 4. Switch active project pointers & UID
+  local cur_uid = state.ensure_project_uid(cur_proj)
   state.last_proj = cur_proj
   state.last_projfn = cur_projfn
-  state.last_proj_key = tostring(cur_proj)
+  state.last_proj_uid = cur_uid
+  state.last_proj_key = cur_uid
 
-  -- 5. Restore target project state from memory cache or ProjExtState
-  local cur_key = tostring(cur_proj)
-  local cached = state._projects_cache[cur_key]
-  if cached then
-    state.subtitles = cached.subtitles or {}
+  -- 5. Restore target project state from memory cache (verified by UID + ptr) or ProjExtState
+  local cached = state._projects_cache and state._projects_cache[cur_uid]
+  if cached and cached._proj_ptr == cur_proj then
+    state.subtitles = deep_copy_subtitles(cached.subtitles or {})
+    if state.subtitles then
+      for _, sub in ipairs(state.subtitles) do
+        state.prepare_sub_props(sub)
+      end
+    end
     state.filepath = cached.filepath
     state.filename = cached.filename
     state.format = cached.format
-    state.actors = cached.actors or {}
-    state.actor_counts = cached.actor_counts or {}
-    state.actor_palette = cached.actor_palette or {}
-    state.selected_actors = cached.selected_actors or {}
+    state.actors = deep_copy_table(cached.actors or {})
+    state.actor_counts = deep_copy_table(cached.actor_counts or {})
+    state.actor_palette = deep_copy_table(cached.actor_palette or {})
+    state.selected_actors = deep_copy_table(cached.selected_actors or {})
     state.undo_history = cached.undo_history or {}
     state.current_step_id = cached.current_step_id
     state.next_step_id = cached.next_step_id

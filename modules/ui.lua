@@ -2720,13 +2720,21 @@ function ui.render_note_view(ctx, state, ImGui, is_focus_mode)
 
         for i, line_str in ipairs(lines) do
 
-          local lw = line_widths[i] or 0
+          local clean_line, marks = parser.extract_stress_marks(line_str)
+
+          local lw = (marks and select(1, ImGui.CalcTextSize(ctx, clean_line))) or line_widths[i] or 0
 
           local lx = math.floor(center_cx - lw * 0.5)
 
           local ly = start_text_y + (i - 1) * (line_h + line_gap)
 
-          ImGui.DrawList_AddText(draw_list, lx, ly, txt_col, line_str)
+          ImGui.DrawList_AddText(draw_list, lx, ly, txt_col, clean_line)
+
+          if marks then
+
+            parser.draw_stress_marks_on_line(ctx, ImGui, draw_list, lx, ly, clean_line, marks, txt_col, chosen_sz)
+
+          end
 
         end
 
@@ -4130,11 +4138,19 @@ function ui.render_subtitles_list(ctx, state, ImGui, is_focus_mode)
 
 
 
-        ImGui.PushStyleColor(ctx, ImGui.Col_Text, text_u32)
+        if parser.draw_wrapped_text_with_stress then
 
-        ImGui.TextWrapped(ctx, single_line)
+          parser.draw_wrapped_text_with_stress(ctx, ImGui, single_line, text_u32, nil)
 
-        ImGui.PopStyleColor(ctx, 1)
+        else
+
+          ImGui.PushStyleColor(ctx, ImGui.Col_Text, text_u32)
+
+          ImGui.TextWrapped(ctx, single_line)
+
+          ImGui.PopStyleColor(ctx, 1)
+
+        end
 
 
 
@@ -7728,6 +7744,8 @@ function ui.render_tab_overlay(ctx, state, ImGui)
 
     ImGui.SetNextItemWidth(ctx, 200)
 
+    local p_tf_c, p_tf_v = push_modern_combo_styles(ctx, ImGui, state)
+
     if ImGui.BeginCombo(ctx, "##timer_format_combo", cur_fmt_name) then
 
       for _, opt in ipairs(fmt_options) do
@@ -7750,6 +7768,8 @@ function ui.render_tab_overlay(ctx, state, ImGui)
 
     end
 
+    pop_modern_combo_styles(ctx, ImGui, p_tf_c, p_tf_v)
+
 
 
     ImGui.Spacing(ctx)
@@ -7761,6 +7781,8 @@ function ui.render_tab_overlay(ctx, state, ImGui)
     local cur_font = state.timer_overlay_font_family or "Segoe UI"
 
     ImGui.SetNextItemWidth(ctx, 220)
+
+    local p_tfont_c, p_tfont_v = push_modern_combo_styles(ctx, ImGui, state)
 
     if ImGui.BeginCombo(ctx, "##timer_font_combo", cur_font) then
 
@@ -7784,6 +7806,8 @@ function ui.render_tab_overlay(ctx, state, ImGui)
 
     end
 
+    pop_modern_combo_styles(ctx, ImGui, p_tfont_c, p_tfont_v)
+
 
 
     ImGui.Spacing(ctx)
@@ -7806,6 +7830,8 @@ function ui.render_tab_overlay(ctx, state, ImGui)
 
     ImGui.SetNextItemWidth(ctx, 200)
 
+    local p_tcm_c, p_tcm_v = push_modern_combo_styles(ctx, ImGui, state)
+
     if ImGui.BeginCombo(ctx, "##timer_color_mode_combo", cur_mode_label) then
 
       for _, opt in ipairs(cm_options) do
@@ -7827,6 +7853,8 @@ function ui.render_tab_overlay(ctx, state, ImGui)
       ImGui.EndCombo(ctx)
 
     end
+
+    pop_modern_combo_styles(ctx, ImGui, p_tcm_c, p_tcm_v)
 
     if ImGui.IsItemHovered(ctx) then
 
@@ -7888,7 +7916,7 @@ function ui.render_tab_overlay(ctx, state, ImGui)
 
     local cur_t_alpha_pct = (state.timer_overlay_bg_alpha or 0.75) * 100
 
-    ImGui.Text(ctx, string.format("Прозрачность фона таймера (%.0f%%):", cur_t_alpha_pct))
+    ImGui.Text(ctx, string.format("Непрозрачность фона таймера (%.0f%%):", cur_t_alpha_pct))
 
     local rv_t_alpha, new_t_alpha = render_modern_slider(ctx, state, ImGui, "timer_ov_alpha", cur_t_alpha_pct, 0.0, 100.0, "%.0f%%", act_acc, 260)
 
@@ -7942,7 +7970,45 @@ function ui.render_tab_overlay(ctx, state, ImGui)
 
   if open_ov2 then
 
-    render_section_header(ctx, ImGui, "РАЗМЕРЫ ШРИФТОВ ХАРДСАБА", act_acc)
+    render_section_header(ctx, ImGui, "ШРИФТ И РАЗМЕРЫ ХАРДСАБА", act_acc)
+
+
+
+    ImGui.Text(ctx, "Гарнитура шрифта хардсаба:")
+
+    local ov_fonts_list = { "sans-serif", "Segoe UI", "Roboto", "Arial", "Impact", "Consolas", "Calibri", "Trebuchet MS", "Verdana" }
+
+    local cur_ov_font = state.overlay_font_family or "sans-serif"
+
+    ImGui.SetNextItemWidth(ctx, 220)
+
+    local p_ovf_c, p_ovf_v = push_modern_combo_styles(ctx, ImGui, state)
+
+    if ImGui.BeginCombo(ctx, "##overlay_font_combo", cur_ov_font) then
+
+      for _, f_name in ipairs(ov_fonts_list) do
+
+        local is_sel = (cur_ov_font == f_name)
+
+        if ImGui.Selectable(ctx, f_name, is_sel) then
+
+          state.overlay_font_family = f_name
+
+          state.save_settings()
+
+        end
+
+        if is_sel then ImGui.SetItemDefaultFocus(ctx) end
+
+      end
+
+      ImGui.EndCombo(ctx)
+
+    end
+
+    pop_modern_combo_styles(ctx, ImGui, p_ovf_c, p_ovf_v)
+
+    ImGui.Spacing(ctx)
 
 
 
@@ -7988,13 +8054,57 @@ function ui.render_tab_overlay(ctx, state, ImGui)
 
 
 
+    local cur_nxt_gap_pct = (state.overlay_next_gap_ratio or 0.0) * 100.0
+
+    ImGui.Text(ctx, string.format("Отступ от прогресс-бара до след. реплики (%.0f%% строки):", cur_nxt_gap_pct))
+
+    local rv_nxt_gap, new_nxt_gap = render_modern_slider(ctx, state, ImGui, "ov_nxt_gap", cur_nxt_gap_pct, 0.0, 200.0, "%.0f%%", act_acc, 260)
+
+    if rv_nxt_gap then
+
+      state.overlay_next_gap_ratio = new_nxt_gap / 100.0
+
+      state.save_settings()
+
+    end
+
+    if ImGui.IsItemHovered(ctx) then
+
+      set_tooltip(ctx, state, ImGui, "Вертикальный отступ между прогресс-баром и следующей репликой в процентах от высоты строки. Масштабируется автоматически под размер шрифта и разрешение экрана.")
+
+    end
+
+
+
+    local cur_nxt_dim_pct = (state.overlay_next_dim ~= nil and state.overlay_next_dim or 0.42) * 100.0
+
+    ImGui.Text(ctx, string.format("Затемнение следующей реплики (%.0f%%):", cur_nxt_dim_pct))
+
+    local rv_nxt_dim, new_nxt_dim = render_modern_slider(ctx, state, ImGui, "ov_nxt_dim", cur_nxt_dim_pct, 0.0, 90.0, "%.0f%%", act_acc, 260)
+
+    if rv_nxt_dim then
+
+      state.overlay_next_dim = new_nxt_dim / 100.0
+
+      state.save_settings()
+
+    end
+
+    if ImGui.IsItemHovered(ctx) then
+
+      set_tooltip(ctx, state, ImGui, "Насколько приглушать яркость и непрозрачность следующей реплики (0% — без затемнения, 42% — стандартно, 90% — сильное затемнение).")
+
+    end
+
+
+
     render_section_header(ctx, ImGui, "ВНЕШНИЙ ВИД И ЦВЕТА ХАРДСАБА", act_acc)
 
 
 
     local cur_alpha_pct = (state.overlay_bg_alpha or 0.75) * 100
 
-    ImGui.Text(ctx, string.format("Прозрачность фона хардсаба (%.0f%%):", cur_alpha_pct))
+    ImGui.Text(ctx, string.format("Непрозрачность фона хардсаба (%.0f%%):", cur_alpha_pct))
 
     local rv_alpha, new_alpha = render_modern_slider(ctx, state, ImGui, "ov_alpha", cur_alpha_pct, 0.0, 100.0, "%.0f%%", act_acc, 260)
 
@@ -8064,6 +8174,104 @@ function ui.render_tab_overlay(ctx, state, ImGui)
 
 
 
+    ImGui.Spacing(ctx)
+
+    local rv_out, new_out = render_toggle_switch(ctx, state, ImGui, "ov_text_outline", "Обводка букв в хардсабе", state.overlay_outline, act_acc)
+
+    if rv_out then
+
+      state.overlay_outline = new_out
+
+      state.save_settings()
+
+    end
+
+    if ImGui.IsItemHovered(ctx) then
+
+      set_tooltip(ctx, state, ImGui, "Рисует контрастный контур вокруг букв в окне хардсаба для лучшей читаемости поверх видео.")
+
+    end
+
+
+
+    if state.overlay_outline then
+
+      ImGui.Indent(ctx, 24)
+
+      ImGui.Spacing(ctx)
+
+
+
+      local cur_out_thick = state.overlay_outline_thickness or 1.5
+
+      ImGui.Text(ctx, string.format("Толщина обводки (%.1f px):", cur_out_thick))
+
+      local rv_oth, new_oth = render_modern_slider(ctx, state, ImGui, "ov_out_thick", cur_out_thick, 0.5, 5.0, "%.1f px", act_acc, 236)
+
+      if rv_oth then
+
+        state.overlay_outline_thickness = new_oth
+
+        state.save_settings()
+
+      end
+
+
+
+      local cur_out_alpha_pct = (state.overlay_outline_alpha ~= nil and state.overlay_outline_alpha or 1.0) * 100.0
+
+      ImGui.Text(ctx, string.format("Непрозрачность обводки (%.0f%%):", cur_out_alpha_pct))
+
+      local rv_oa, new_oa = render_modern_slider(ctx, state, ImGui, "ov_out_alpha", cur_out_alpha_pct, 0.0, 100.0, "%.0f%%", act_acc, 236)
+
+      if rv_oa then
+
+        state.overlay_outline_alpha = new_oa / 100.0
+
+        state.save_settings()
+
+      end
+
+
+
+      local out_c = state.overlay_outline_color or { 0.0, 0.0, 0.0 }
+
+      local out_ir = math.floor((out_c[1] or 0.0) * 255 + 0.5)
+
+      local out_ig = math.floor((out_c[2] or 0.0) * 255 + 0.5)
+
+      local out_ib = math.floor((out_c[3] or 0.0) * 255 + 0.5)
+
+      local cur_out_rgb = ((out_ir & 0xFF) << 16) | ((out_ig & 0xFF) << 8) | (out_ib & 0xFF)
+
+      ImGui.SetNextItemWidth(ctx, 160)
+
+      local rv_ocol, new_out_rgb = ImGui.ColorEdit3(ctx, "Цвет обводки", cur_out_rgb)
+
+      if rv_ocol then
+
+        if not state.overlay_outline_color then state.overlay_outline_color = { 0.0, 0.0, 0.0 } end
+
+        state.overlay_outline_color[1] = ((new_out_rgb >> 16) & 0xFF) / 255
+
+        state.overlay_outline_color[2] = ((new_out_rgb >> 8) & 0xFF) / 255
+
+        state.overlay_outline_color[3] = (new_out_rgb & 0xFF) / 255
+
+        state.save_settings()
+
+      end
+
+
+
+      ImGui.Unindent(ctx, 24)
+
+    end
+
+    ImGui.Spacing(ctx)
+
+
+
     local alignments = { "Слева", "По центру", "Справа" }
 
     ImGui.SetNextItemWidth(ctx, 160)
@@ -8106,11 +8314,29 @@ function ui.render_tab_overlay(ctx, state, ImGui)
 
     if render_reset_pill_button(ctx, ImGui, "reset_overlay_fonts", "Сбросить настройки оверлеев", btn_w, nil, true) then
 
+      state.overlay_font_family = "sans-serif"
+
       state.overlay_font_size = 24.0
 
       state.overlay_actor_font_size = 18.0
 
       state.overlay_next_font_size = 16.0
+
+      state.overlay_next_gap_ratio = 0.0
+
+      state.overlay_next_dim = 0.42
+
+      state.overlay_outline = false
+
+      state.overlay_outline_thickness = 1.5
+
+      state.overlay_outline_color = { 0.0, 0.0, 0.0 }
+
+      state.overlay_outline_alpha = 1.0
+
+      state.overlay_bg_alpha = 0.75
+
+      state.overlay_bg_color = { 0.0, 0.0, 0.0, 0.75 }
 
       state.overlay_always_on_top = false
 
@@ -10536,6 +10762,12 @@ function ui.draw(ctx, state, ImGui)
 
   end
 
+  if state._startup_no_focus and ImGui.WindowFlags_NoFocusOnAppearing then
+
+    win_flags = win_flags | ImGui.WindowFlags_NoFocusOnAppearing
+
+  end
+
   is_frame_active = true
 
   local visible, open = ImGui.Begin(ctx, "NutNotes###MAIN_NUTNOTES_WINDOW", true, win_flags)
@@ -11452,9 +11684,29 @@ function ui.draw(ctx, state, ImGui)
 
 
 
-      local draw_list = ImGui.GetWindowDrawList(ctx)
+      -- Ensure active_tab still exists if an optional tab was disabled
 
-      local start_x, start_y = ImGui.GetCursorScreenPos(ctx)
+      local active_found = false
+
+      for _, tab in ipairs(tabs_meta) do
+
+        if state.active_tab == tab.id then
+
+          active_found = true
+
+          break
+
+        end
+
+      end
+
+      if not active_found then
+
+        state.active_tab = "TAB_SUBS"
+
+      end
+
+
 
       local avail_w, _ = ImGui.GetContentRegionAvail(ctx)
 
@@ -11462,79 +11714,59 @@ function ui.draw(ctx, state, ImGui)
 
       local line_h = 2.0
 
-      local line_y = start_y + tab_h
+      local pad_x = 16.0
+
+      local tab_gap = 3.0
 
 
+
+      -- Measure total width of all tabs to decide if horizontal scrollbar is needed
+
+      local total_tabs_w = 0.0
+
+      local tab_widths = {}
 
       for i, tab in ipairs(tabs_meta) do
 
-        local is_curr = (state.active_tab == tab.id)
+        local tw = select(1, ImGui.CalcTextSize(ctx, tab.label)) or 60.0
 
-        local txt_w, txt_h = ImGui.CalcTextSize(ctx, tab.label)
+        local w = tw + pad_x * 2.0
 
-        local pad_x = 16.0
+        tab_widths[i] = { w = w, tw = tw }
 
-        local tab_w = txt_w + pad_x * 2.0
+        total_tabs_w = total_tabs_w + w + ((i < #tabs_meta) and tab_gap or 0.0)
 
-
-
-        local cur_tab_x, cur_tab_y = ImGui.GetCursorScreenPos(ctx)
+      end
 
 
 
-        -- Invisible button covering the tab area for interaction (no hover visual change)
+      local needs_tab_scroll = (total_tabs_w > avail_w)
 
-        if ImGui.InvisibleButton(ctx, "###tab_nav_" .. tab.id, tab_w, tab_h) then
+      local tab_bar_open = true
 
-          state.active_tab = tab.id
+      if needs_tab_scroll then
 
-          if tab.id == "TAB_SUBS" then
+        local sb_flags = (ImGui.WindowFlags_HorizontalScrollbar or 0) | (ImGui.WindowFlags_NoScrollWithMouse or 0)
 
-            state.last_centered_idx = -1
+        ImGui.PushStyleVar(ctx, ImGui.StyleVar_WindowPadding, 0.0, 0.0)
 
-            state.need_calc_scroll_target = true
+        ImGui.PushStyleVar(ctx, ImGui.StyleVar_ScrollbarSize, 6.0)
 
-            state.suppress_autoscroll_until = 0
+        tab_bar_open = ImGui.BeginChild(ctx, "TabBarScrollArea", avail_w, tab_h + line_h + 10.0, 0, sb_flags)
+
+        if tab_bar_open and ImGui.IsWindowHovered(ctx) and ImGui.GetMouseWheel then
+
+          local wheel = ImGui.GetMouseWheel(ctx)
+
+          if wheel and wheel ~= 0 and ImGui.GetScrollX and ImGui.SetScrollX then
+
+            local cur_sx = ImGui.GetScrollX(ctx) or 0.0
+
+            local max_sx = (ImGui.GetScrollMaxX and ImGui.GetScrollMaxX(ctx)) or math.max(0.0, total_tabs_w - avail_w)
+
+            ImGui.SetScrollX(ctx, math.max(0.0, math.min(max_sx, cur_sx - wheel * 42.0)))
 
           end
-
-          state.save_settings()
-
-        end
-
-
-
-        local bg_col = is_curr and active_tab_bg or inactive_tab_bg
-
-        local txt_col = is_curr and 0xFFFFFFFF or 0xB0BAC8FF
-
-
-
-        -- Draw tab background with ONLY top corners rounded (flat bottom edge!)
-
-        local round_flags = ImGui.DrawFlags_RoundCornersTop or 0
-
-        -- For active tab: extend height by 1px so it directly overlaps/touches the accent line
-
-        local tab_bottom_y = is_curr and (line_y + 1.0) or line_y
-
-        ImGui.DrawList_AddRectFilled(draw_list, cur_tab_x, start_y, cur_tab_x + tab_w, tab_bottom_y, bg_col, 6.0, round_flags)
-
-
-
-        -- Draw centered text
-
-        local tx = cur_tab_x + (tab_w - txt_w) * 0.5
-
-        local ty = start_y + (tab_h - txt_h) * 0.5
-
-        ImGui.DrawList_AddText(draw_list, tx, ty, txt_col, tab.label)
-
-
-
-        if i < #tabs_meta then
-
-          ImGui.SameLine(ctx, 0, 3.0)
 
         end
 
@@ -11542,15 +11774,115 @@ function ui.draw(ctx, state, ImGui)
 
 
 
-      -- Horizontal accent boundary line spanning the full width
+      if tab_bar_open then
 
-      ImGui.DrawList_AddRectFilled(draw_list, start_x, line_y, start_x + avail_w, line_y + line_h, accent_line_col)
+        local draw_list = ImGui.GetWindowDrawList(ctx)
+
+        local start_x, start_y = ImGui.GetCursorScreenPos(ctx)
+
+        local line_y = start_y + tab_h
 
 
 
-      -- Advance cursor below the horizontal accent boundary line properly using Dummy
+        for i, tab in ipairs(tabs_meta) do
 
-      ImGui.Dummy(ctx, 0.0, line_h + 6.0)
+          local is_curr = (state.active_tab == tab.id)
+
+          local txt_w = tab_widths[i].tw
+
+          local _, txt_h = ImGui.CalcTextSize(ctx, tab.label)
+
+          local tab_w = tab_widths[i].w
+
+          local cur_tab_x, _ = ImGui.GetCursorScreenPos(ctx)
+
+
+
+          -- Invisible button covering the tab area for interaction (no hover visual change)
+
+          if ImGui.InvisibleButton(ctx, "###tab_nav_" .. tab.id, tab_w, tab_h) then
+
+            state.active_tab = tab.id
+
+            if tab.id == "TAB_SUBS" then
+
+              state.last_centered_idx = -1
+
+              state.need_calc_scroll_target = true
+
+              state.suppress_autoscroll_until = 0
+
+            end
+
+            state.save_settings()
+
+          end
+
+
+
+          local bg_col = is_curr and active_tab_bg or inactive_tab_bg
+
+          local txt_col = is_curr and 0xFFFFFFFF or 0xB0BAC8FF
+
+
+
+          -- Draw tab background with ONLY top corners rounded (flat bottom edge!)
+
+          local round_flags = ImGui.DrawFlags_RoundCornersTop or 0
+
+          local tab_bottom_y = is_curr and (line_y + 1.0) or line_y
+
+          ImGui.DrawList_AddRectFilled(draw_list, cur_tab_x, start_y, cur_tab_x + tab_w, tab_bottom_y, bg_col, 6.0, round_flags)
+
+
+
+          -- Draw centered text
+
+          local tx = cur_tab_x + (tab_w - txt_w) * 0.5
+
+          local ty = start_y + (tab_h - txt_h) * 0.5
+
+          ImGui.DrawList_AddText(draw_list, tx, ty, txt_col, tab.label)
+
+
+
+          if i < #tabs_meta then
+
+            ImGui.SameLine(ctx, 0, tab_gap)
+
+          end
+
+        end
+
+
+
+        -- Horizontal accent boundary line spanning full tab bar width
+
+        local line_w = math.max(avail_w, total_tabs_w)
+
+        ImGui.DrawList_AddRectFilled(draw_list, start_x, line_y, start_x + line_w, line_y + line_h, accent_line_col)
+
+
+
+        if not needs_tab_scroll then
+
+          ImGui.Dummy(ctx, 0.0, line_h + 6.0)
+
+        end
+
+      end
+
+
+
+      if needs_tab_scroll then
+
+        ImGui.EndChild(ctx)
+
+        ImGui.PopStyleVar(ctx, 2)
+
+        ImGui.Dummy(ctx, 0.0, 2.0)
+
+      end
 
 
 

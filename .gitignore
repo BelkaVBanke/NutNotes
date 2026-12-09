@@ -49,6 +49,14 @@ reaper_imgui_doc.html
 github_preview_v1_logo.png
 github_preview_v2_logo_text.png
 
+
+*.md
+!README.md
+!installer/README.md
+!THIRD_PARTY_NOTICES.md
+!CHANGELOG.md
+!LICENSE.md
+
 # Файлы REAPER
 *.rpp-bak
 *.RPP-UNDO

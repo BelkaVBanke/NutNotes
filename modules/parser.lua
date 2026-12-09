@@ -51,18 +51,173 @@ function parser.utf8_lower(str)
   return s
 end
 
--- Safe UTF-8 character length (counting unicode code points instead of raw bytes)
+-- Safe UTF-8 character length (counting visible unicode code points, excluding combining diacritical marks U+0300-U+036F)
 function parser.utf8_len(str)
   if not str or #str == 0 then return 0 end
+  -- Strip combining diacritical marks (U+0300..U+036F -> UTF-8 0xCC 0x80..0xBF, 0xCD 0x80..0xAF) for CPS accuracy
+  local s = str
+  if s:find("\204", 1, true) or s:find("\205", 1, true) then
+    s = s:gsub("\204[\128-\191]", ""):gsub("\205[\128-\175]", "")
+  end
+  if #s == 0 then return 0 end
   if utf8 and utf8.len then
-    local ok, len = pcall(utf8.len, str)
+    local ok, len = pcall(utf8.len, s)
     if ok and len then return len end
   end
   local count = 0
-  for _ in str:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+  for _ in s:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
     count = count + 1
   end
-  return (count > 0) and count or #str
+  return (count > 0) and count or #s
+end
+
+-- Helper: check if a single UTF-8 character is uppercase (ASCII A-Z or Cyrillic А-Я, Ё)
+local function is_utf8_upper_char(ch)
+  if not ch or #ch == 0 then return false end
+  local b1 = ch:byte(1)
+  if #ch == 1 then
+    return (b1 >= 65 and b1 <= 90)
+  elseif #ch == 2 and b1 == 208 then
+    local b2 = ch:byte(2)
+    return (b2 == 129) or (b2 >= 144 and b2 <= 175) -- Ё or А..Я
+  end
+  return false
+end
+
+-- Extract combining stress marks (U+0301 acute \204\129, U+0300 grave \204\128) from text.
+-- Returns: clean_display_str, marks_array (or nil if none found -> zero overhead fast path)
+function parser.extract_stress_marks(str)
+  if not str or #str == 0 then return "", nil end
+  if not str:find("\204", 1, true) then
+    return str, nil
+  end
+
+  local out = {}
+  local marks = nil
+  local out_len = 0
+  local last_start = nil
+  local last_end = nil
+  local last_ch = nil
+
+  for ch in str:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+    if ch == "\204\129" or ch == "\204\128" then
+      if last_start and last_end then
+        if not marks then marks = {} end
+        marks[#marks + 1] = {
+          byte_start = last_start,
+          byte_end = last_end,
+          kind = (ch == "\204\129") and "acute" or "grave",
+          is_upper = is_utf8_upper_char(last_ch),
+        }
+      end
+    else
+      local s_pos = out_len + 1
+      out[#out + 1] = ch
+      out_len = out_len + #ch
+      last_start = s_pos
+      last_end = out_len
+      last_ch = ch
+    end
+  end
+
+  return table.concat(out), marks
+end
+
+-- Draw extracted combining stress marks over a rendered single line of clean_text at screen (x, y)
+function parser.draw_stress_marks_on_line(ctx, ImGui, dl, x, y, clean_text, marks, color_u32, font_size, outline_col_u32, outline_thick)
+  if not marks or #marks == 0 or not dl or not ImGui or not ImGui.DrawList_AddLine then return end
+  local _, def_h = ImGui.CalcTextSize(ctx, "А")
+  local fs = (font_size and font_size > 0) and font_size or (def_h and def_h > 0 and def_h) or 16.0
+  local stroke_thick = math.max(1.2, fs * 0.075)
+  local dx = math.max(1.4, fs * 0.105)
+
+  for i = 1, #marks do
+    local m = marks[i]
+    local prefix = (m.byte_start > 1) and clean_text:sub(1, m.byte_start - 1) or ""
+    local ch = clean_text:sub(m.byte_start, m.byte_end)
+    local px = (#prefix > 0) and (select(1, ImGui.CalcTextSize(ctx, prefix)) or 0) or 0
+    local cw = select(1, ImGui.CalcTextSize(ctx, ch)) or (fs * 0.5)
+    local cx = x + px + cw * 0.52
+
+    local y_top, y_bot
+    if m.is_upper then
+      y_top = y + fs * 0.00
+      y_bot = y + fs * 0.16
+    else
+      y_top = y + fs * 0.14
+      y_bot = y + fs * 0.31
+    end
+
+    local x1, y1, x2, y2
+    if m.kind == "grave" then
+      x1, y1, x2, y2 = cx - dx, y_top, cx + dx, y_bot
+    else
+      -- Acute accent (ударение): top-right to bottom-left
+      x1, y1, x2, y2 = cx + dx, y_top, cx - dx, y_bot
+    end
+
+    if outline_col_u32 and outline_thick and outline_thick > 0 then
+      ImGui.DrawList_AddLine(dl, x1, y1, x2, y2, outline_col_u32, stroke_thick + outline_thick * 1.8)
+    end
+    ImGui.DrawList_AddLine(dl, x1, y1, x2, y2, color_u32, stroke_thick)
+  end
+end
+
+-- Wrapped ImGui text renderer that preserves combining stress marks (U+0301 / U+0300)
+function parser.draw_wrapped_text_with_stress(ctx, ImGui, text, color_u32, font_size)
+  if not text or #text == 0 then
+    ImGui.Text(ctx, "")
+    return
+  end
+  if not text:find("\204", 1, true) then
+    ImGui.PushStyleColor(ctx, ImGui.Col_Text, color_u32)
+    ImGui.TextWrapped(ctx, text)
+    ImGui.PopStyleColor(ctx, 1)
+    return
+  end
+
+  local avail_w = select(1, ImGui.GetContentRegionAvail(ctx)) or 300.0
+  local max_w = math.max(40.0, avail_w)
+  local dl = ImGui.GetWindowDrawList(ctx)
+  local start_cur_x = ImGui.GetCursorPosX(ctx)
+
+  -- Wrap words using stripped widths so wrapping matches visual text width
+  local lines = {}
+  local words = {}
+  for w in text:gmatch("%S+") do
+    words[#words + 1] = w
+  end
+  if #words == 0 then
+    lines[1] = text
+  else
+    local cur_line = words[1]
+    for i = 2, #words do
+      local test_line = cur_line .. " " .. words[i]
+      local test_clean = parser.extract_stress_marks(test_line)
+      local tw = select(1, ImGui.CalcTextSize(ctx, test_clean)) or 0
+      if tw <= max_w then
+        cur_line = test_line
+      else
+        lines[#lines + 1] = cur_line
+        cur_line = words[i]
+      end
+    end
+    lines[#lines + 1] = cur_line
+  end
+
+  ImGui.PushStyleColor(ctx, ImGui.Col_Text, color_u32)
+  for idx = 1, #lines do
+    if idx > 1 then
+      ImGui.SetCursorPosX(ctx, start_cur_x)
+    end
+    local sx, sy = ImGui.GetCursorScreenPos(ctx)
+    local clean_l, marks = parser.extract_stress_marks(lines[idx])
+    ImGui.Text(ctx, clean_l)
+    if marks then
+      parser.draw_stress_marks_on_line(ctx, ImGui, dl, sx, sy, clean_l, marks, color_u32, font_size)
+    end
+  end
+  ImGui.PopStyleColor(ctx, 1)
 end
 
 -- Get subtitle character count with caching (Single Source of Truth)

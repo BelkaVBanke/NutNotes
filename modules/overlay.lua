@@ -23,27 +23,34 @@ local overlay_font_cache = {}
 local overlay_pending_fonts = {}
 local timer_font_cache = {}
 local is_overlay_frame_active = false
+local last_overlay_font_family = nil
+local active_overlay_font_family = "sans-serif"
 local last_timer_font_family = nil
 
-function overlay.attach_font_now(ctx, ImGui, size)
+function overlay.attach_font_now(ctx, ImGui, size, family)
   if not ImGui or not ImGui.CreateFont or not ImGui.Attach or not ctx then return nil end
+  family = family or active_overlay_font_family or "sans-serif"
   size = math.max(9, math.min(160, math.floor(size)))
-  if overlay_font_cache[size] ~= nil then
-    return overlay_font_cache[size]
+  local key = family .. "_" .. tostring(size)
+  if overlay_font_cache[key] ~= nil then
+    return overlay_font_cache[key]
   end
 
-  local ok, f = pcall(ImGui.CreateFont, 'sans-serif', size, 0)
+  local ok, f = pcall(ImGui.CreateFont, family, size, 0)
   if not (ok and f) then
-    ok, f = pcall(ImGui.CreateFont, 'sans-serif', 0)
+    ok, f = pcall(ImGui.CreateFont, family, 0)
+  end
+  if not (ok and f) and family ~= "sans-serif" then
+    ok, f = pcall(ImGui.CreateFont, 'sans-serif', size, 0)
   end
   if ok and f then
     local a_ok = pcall(ImGui.Attach, ctx, f)
     if a_ok then
-      overlay_font_cache[size] = f
+      overlay_font_cache[key] = f
       return f
     end
   end
-  overlay_font_cache[size] = false
+  overlay_font_cache[key] = false
   return nil
 end
 
@@ -69,25 +76,50 @@ local function get_timer_font(ctx, ImGui, family, size)
   return nil
 end
 
-local function find_closest_overlay_font(size)
+local function find_closest_overlay_font(size, family)
+  family = family or active_overlay_font_family or "sans-serif"
   size = math.max(9, math.min(160, math.floor(size)))
-  if overlay_font_cache[size] then return overlay_font_cache[size] end
+  local exact_key = family .. "_" .. tostring(size)
+  if overlay_font_cache[exact_key] then return overlay_font_cache[exact_key] end
+
   local best_f = nil
   local best_diff = 999
-  -- First try font smaller than or equal to requested size
-  for sz, f in pairs(overlay_font_cache) do
+  -- First try font of matching family smaller than or equal to requested size
+  for k, f in pairs(overlay_font_cache) do
     if f and type(f) ~= "boolean" then
-      local diff = size - sz
-      if diff >= 0 and diff < best_diff then
-        best_diff = diff
-        best_f = f
+      local fam, sz_str = k:match("^(.-)_(%d+)$")
+      if fam == family and sz_str then
+        local sz = tonumber(sz_str)
+        local diff = size - sz
+        if diff >= 0 and diff < best_diff then
+          best_diff = diff
+          best_f = f
+        end
       end
     end
   end
   if best_f then return best_f end
 
-  for sz, f in pairs(overlay_font_cache) do
+  for k, f in pairs(overlay_font_cache) do
     if f and type(f) ~= "boolean" then
+      local fam, sz_str = k:match("^(.-)_(%d+)$")
+      if fam == family and sz_str then
+        local sz = tonumber(sz_str)
+        local diff = math.abs(sz - size)
+        if diff < best_diff then
+          best_diff = diff
+          best_f = f
+        end
+      end
+    end
+  end
+  if best_f then return best_f end
+
+  -- Fallback to any loaded sans-serif / cached font
+  for k, f in pairs(overlay_font_cache) do
+    if f and type(f) ~= "boolean" then
+      local _, sz_str = k:match("^(.-)_(%d+)$")
+      local sz = tonumber(sz_str) or 24
       local diff = math.abs(sz - size)
       if diff < best_diff then
         best_diff = diff
@@ -131,14 +163,24 @@ local function find_closest_timer_font(family, size)
   return find_closest_overlay_font(size)
 end
 
+local OVERLAY_COMMON_SIZES = { 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48, 52, 56, 60, 64, 72, 80, 88, 96, 112, 128, 144, 160 }
+
 function overlay.init_fonts(ctx, state, ImGui)
   if not ImGui or not ImGui.CreateFont or not ImGui.Attach or not ctx then return end
-  local common_sizes = { 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48, 52, 56, 60, 64, 72, 80, 88, 96, 112, 128, 144, 160 }
+  local ofam = (state and state.overlay_font_family) or "sans-serif"
+  active_overlay_font_family = ofam
+  last_overlay_font_family = ofam
+
+  local common_sizes = {}
+  for i = 1, #OVERLAY_COMMON_SIZES do common_sizes[i] = OVERLAY_COMMON_SIZES[i] end
   if state and state.overlay_font_size then
     table.insert(common_sizes, math.floor(state.overlay_font_size))
   end
   for _, sz in ipairs(common_sizes) do
-    overlay.attach_font_now(ctx, ImGui, sz)
+    overlay.attach_font_now(ctx, ImGui, sz, ofam)
+    if ofam ~= "sans-serif" then
+      overlay.attach_font_now(ctx, ImGui, sz, "sans-serif")
+    end
   end
 
   local timer_fam = (state and state.timer_overlay_font_family) or "Segoe UI"
@@ -154,9 +196,21 @@ end
 
 function overlay.check_fonts(ctx, state, ImGui)
   if not ImGui or not ImGui.CreateFont or not ImGui.Attach or not ctx then return end
-  for sz, _ in pairs(overlay_pending_fonts) do
-    if overlay_font_cache[sz] == nil or overlay_font_cache[sz] == false then
-      overlay.attach_font_now(ctx, ImGui, sz)
+  local cur_ofam = (state and state.overlay_font_family) or "sans-serif"
+  active_overlay_font_family = cur_ofam
+  if cur_ofam ~= last_overlay_font_family then
+    last_overlay_font_family = cur_ofam
+    for _, sz in ipairs(OVERLAY_COMMON_SIZES) do
+      overlay.attach_font_now(ctx, ImGui, sz, cur_ofam)
+    end
+    if state and state.overlay_font_size then
+      overlay.attach_font_now(ctx, ImGui, math.floor(state.overlay_font_size), cur_ofam)
+    end
+  end
+
+  for key, req in pairs(overlay_pending_fonts) do
+    if overlay_font_cache[key] == nil or overlay_font_cache[key] == false then
+      overlay.attach_font_now(ctx, ImGui, req.size, req.family)
     end
   end
   overlay_pending_fonts = {}
@@ -171,19 +225,72 @@ function overlay.check_fonts(ctx, state, ImGui)
   end
 end
 
-local function get_overlay_font(ctx, ImGui, size)
+local function get_overlay_font(ctx, ImGui, size, family)
   if not ImGui or not ImGui.CreateFont or not ImGui.Attach then return nil end
+  family = family or active_overlay_font_family or "sans-serif"
   size = math.max(9, math.min(160, math.floor(size)))
-  if overlay_font_cache[size] then
-    return overlay_font_cache[size]
+  local key = family .. "_" .. tostring(size)
+  if overlay_font_cache[key] then
+    return overlay_font_cache[key]
   end
 
   if not is_overlay_frame_active then
-    return overlay.attach_font_now(ctx, ImGui, size)
+    return overlay.attach_font_now(ctx, ImGui, size, family)
   end
 
-  overlay_pending_fonts[size] = true
-  return find_closest_overlay_font(size)
+  overlay_pending_fonts[key] = { family = family, size = size }
+  return find_closest_overlay_font(size, family)
+end
+
+-- Unified text drawer for hardsub overlay: supports 8-way outline (thickness/color/opacity), drop shadow, and combining stress marks (U+0301)
+local function draw_overlay_text(ctx, ImGui, dl, wx, wy, x, y, text, text_col_u32, shadow_col_u32, state, font_size, alpha_mult)
+  if not text or #text == 0 then return end
+  local clean_text, marks = parser.extract_stress_marks(text)
+  local sx = wx + x
+  local sy = wy + y
+  local a_mult = alpha_mult or 1.0
+
+  if state and state.overlay_outline then
+    local thick = math.max(0.5, math.min(6.0, state.overlay_outline_thickness or 1.5))
+    local o_alpha = math.max(0.0, math.min(1.0, (state.overlay_outline_alpha ~= nil and state.overlay_outline_alpha or 1.0) * a_mult))
+    if o_alpha > 0.01 then
+      local oc = state.overlay_outline_color or { 0.0, 0.0, 0.0 }
+      local outline_u32 = ImGui.ColorConvertDouble4ToU32(oc[1] or 0.0, oc[2] or 0.0, oc[3] or 0.0, o_alpha)
+      local d = thick * 0.7071
+      ImGui.DrawList_AddText(dl, sx - thick, sy, outline_u32, clean_text)
+      ImGui.DrawList_AddText(dl, sx + thick, sy, outline_u32, clean_text)
+      ImGui.DrawList_AddText(dl, sx, sy - thick, outline_u32, clean_text)
+      ImGui.DrawList_AddText(dl, sx, sy + thick, outline_u32, clean_text)
+      ImGui.DrawList_AddText(dl, sx - d, sy - d, outline_u32, clean_text)
+      ImGui.DrawList_AddText(dl, sx + d, sy - d, outline_u32, clean_text)
+      ImGui.DrawList_AddText(dl, sx - d, sy + d, outline_u32, clean_text)
+      ImGui.DrawList_AddText(dl, sx + d, sy + d, outline_u32, clean_text)
+      if thick >= 2.5 then
+        local ht = thick * 0.5
+        local hd = ht * 0.7071
+        ImGui.DrawList_AddText(dl, sx - ht, sy, outline_u32, clean_text)
+        ImGui.DrawList_AddText(dl, sx + ht, sy, outline_u32, clean_text)
+        ImGui.DrawList_AddText(dl, sx, sy - ht, outline_u32, clean_text)
+        ImGui.DrawList_AddText(dl, sx, sy + ht, outline_u32, clean_text)
+        ImGui.DrawList_AddText(dl, sx - hd, sy - hd, outline_u32, clean_text)
+        ImGui.DrawList_AddText(dl, sx + hd, sy - hd, outline_u32, clean_text)
+        ImGui.DrawList_AddText(dl, sx - hd, sy + hd, outline_u32, clean_text)
+        ImGui.DrawList_AddText(dl, sx + hd, sy + hd, outline_u32, clean_text)
+      end
+      ImGui.DrawList_AddText(dl, sx, sy, text_col_u32, clean_text)
+      if marks then
+        parser.draw_stress_marks_on_line(ctx, ImGui, dl, sx, sy, clean_text, marks, text_col_u32, font_size, outline_u32, thick)
+      end
+      return
+    end
+  end
+
+  -- Classic drop shadow fallback when outline is disabled or 0% opacity
+  ImGui.DrawList_AddText(dl, sx + 1.5, sy + 1.5, shadow_col_u32, clean_text)
+  ImGui.DrawList_AddText(dl, sx, sy, text_col_u32, clean_text)
+  if marks then
+    parser.draw_stress_marks_on_line(ctx, ImGui, dl, sx, sy, clean_text, marks, text_col_u32, font_size, shadow_col_u32, 0.8)
+  end
 end
 
 -- Helper to wrap text into lines respecting max_w with active font
@@ -208,7 +315,8 @@ local function wrap_text_lines(ctx, ImGui, text, max_w)
       local cur_line = words[1]
       for i = 2, #words do
         local test_line = cur_line .. " " .. words[i]
-        local tw, _ = ImGui.CalcTextSize(ctx, test_line)
+        local test_clean = parser.extract_stress_marks(test_line)
+        local tw, _ = ImGui.CalcTextSize(ctx, test_clean)
         if tw <= max_w then
           cur_line = test_line
         else
@@ -656,6 +764,8 @@ function overlay.draw(ctx, state, ImGui)
         local main_alpha = is_gap and (ta * 0.65) or ta
         local main_text_u32 = ImGui.ColorConvertDouble4ToU32(cur_tr, cur_tg, cur_tb, main_alpha)
         local main_shadow_u32 = ImGui.ColorConvertDouble4ToU32(0, 0, 0, main_alpha * 0.9)
+        local ov_dl = ImGui.GetWindowDrawList(ctx)
+        local ov_wx, ov_wy = ImGui.GetWindowPos(ctx)
 
         -- OVERTIME / DRIFT BADGE (+X.Xs in top-right corner)
         if state.overlay_show_drift_badge and (is_overtime or current_drift > 0.05) then
@@ -723,7 +833,7 @@ function overlay.draw(ctx, state, ImGui)
           end
 
           local actor_str = "[" .. main_sub.actor .. "]"
-          local act_w, _ = ImGui.CalcTextSize(ctx, actor_str)
+          local act_w, act_h = ImGui.CalcTextSize(ctx, actor_str)
           local act_x = 14
           if state.overlay_align == 1 then
             act_x = math.max(12, (win_w - act_w) * 0.5)
@@ -732,19 +842,9 @@ function overlay.draw(ctx, state, ImGui)
           end
 
           local cur_y = ImGui.GetCursorPosY(ctx)
-          -- Shadow
-          ImGui.SetCursorPosX(ctx, act_x + 1.5)
-          ImGui.SetCursorPosY(ctx, cur_y + 1.5)
-          ImGui.PushStyleColor(ctx, ImGui.Col_Text, main_shadow_u32)
-          ImGui.Text(ctx, actor_str)
-          ImGui.PopStyleColor(ctx, 1)
-
-          -- Main
-          ImGui.SetCursorPosX(ctx, act_x)
-          ImGui.SetCursorPosY(ctx, cur_y)
-          ImGui.PushStyleColor(ctx, ImGui.Col_Text, actor_col_u32)
-          ImGui.Text(ctx, actor_str)
-          ImGui.PopStyleColor(ctx, 1)
+          local act_alpha_mult = is_gap and 0.60 or 1.0
+          draw_overlay_text(ctx, ImGui, ov_dl, ov_wx, ov_wy, act_x, cur_y, actor_str, actor_col_u32, main_shadow_u32, state, act_sz, act_alpha_mult)
+          ImGui.SetCursorPosY(ctx, cur_y + act_h + 4.0)
 
           if act_f_pushed then
             ImGui.PopFont(ctx)
@@ -824,18 +924,8 @@ function overlay.draw(ctx, state, ImGui)
             ImGui.PushFont(ctx, main_act_font)
             act_font_pushed = true
           end
-          -- Shadow
-          ImGui.SetCursorPosX(ctx, act_x + 1.5)
-          ImGui.SetCursorPosY(ctx, act_y + 1.5)
-          ImGui.PushStyleColor(ctx, ImGui.Col_Text, main_shadow_u32)
-          ImGui.Text(ctx, main_actor_str)
-          ImGui.PopStyleColor(ctx, 1)
-          -- Text
-          ImGui.SetCursorPosX(ctx, act_x)
-          ImGui.SetCursorPosY(ctx, act_y)
-          ImGui.PushStyleColor(ctx, ImGui.Col_Text, main_actor_col_u32)
-          ImGui.Text(ctx, main_actor_str)
-          ImGui.PopStyleColor(ctx, 1)
+          local left_act_alpha = is_gap and 0.60 or 1.0
+          draw_overlay_text(ctx, ImGui, ov_dl, ov_wx, ov_wy, act_x, act_y, main_actor_str, main_actor_col_u32, main_shadow_u32, state, main_act_sz, left_act_alpha)
 
           if act_font_pushed then
             ImGui.PopFont(ctx)
@@ -857,20 +947,7 @@ function overlay.draw(ctx, state, ImGui)
               -- Left-aligned within the dialogue text block:
               local line_x = text_col_x
               local line_y = text_y_start + (idx - 1) * chosen_lh
-
-              -- Shadow
-              ImGui.SetCursorPosX(ctx, line_x + 1.5)
-              ImGui.SetCursorPosY(ctx, line_y + 1.5)
-              ImGui.PushStyleColor(ctx, ImGui.Col_Text, main_shadow_u32)
-              ImGui.Text(ctx, line)
-              ImGui.PopStyleColor(ctx, 1)
-
-              -- Main Text
-              ImGui.SetCursorPosX(ctx, line_x)
-              ImGui.SetCursorPosY(ctx, line_y)
-              ImGui.PushStyleColor(ctx, ImGui.Col_Text, main_text_u32)
-              ImGui.Text(ctx, line)
-              ImGui.PopStyleColor(ctx, 1)
+              draw_overlay_text(ctx, ImGui, ov_dl, ov_wx, ov_wy, line_x, line_y, line, main_text_u32, main_shadow_u32, state, chosen_sz, main_alpha)
             end
           end
 
@@ -921,7 +998,8 @@ function overlay.draw(ctx, state, ImGui)
 
           for idx, line in ipairs(chosen_lines) do
             if #line > 0 then
-              local line_w, _ = ImGui.CalcTextSize(ctx, line)
+              local clean_for_w = parser.extract_stress_marks(line)
+              local line_w, _ = ImGui.CalcTextSize(ctx, clean_for_w)
               local x = 14
               if state.overlay_align == 1 then
                 x = math.max(12, (win_w - line_w) * 0.5)
@@ -933,50 +1011,14 @@ function overlay.draw(ctx, state, ImGui)
               if idx == 1 and #main_prefix > 0 and line:sub(1, #main_prefix) == main_prefix then
                 local pref_w, _ = ImGui.CalcTextSize(ctx, main_prefix)
                 local remainder = line:sub(#main_prefix + 1)
-
-                -- Prefix shadow
-                ImGui.SetCursorPosX(ctx, x + 1.5)
-                ImGui.SetCursorPosY(ctx, cur_y + 1.5)
-                ImGui.PushStyleColor(ctx, ImGui.Col_Text, main_shadow_u32)
-                ImGui.Text(ctx, main_prefix)
-                ImGui.PopStyleColor(ctx, 1)
-
-                -- Prefix text
-                ImGui.SetCursorPosX(ctx, x)
-                ImGui.SetCursorPosY(ctx, cur_y)
-                ImGui.PushStyleColor(ctx, ImGui.Col_Text, actor_left_col)
-                ImGui.Text(ctx, main_prefix)
-                ImGui.PopStyleColor(ctx, 1)
+                local pref_alpha = is_gap and 0.60 or 1.0
+                draw_overlay_text(ctx, ImGui, ov_dl, ov_wx, ov_wy, x, cur_y, main_prefix, actor_left_col, main_shadow_u32, state, chosen_sz, pref_alpha)
 
                 if #remainder > 0 then
-                  -- Remainder shadow
-                  ImGui.SetCursorPosX(ctx, x + pref_w + 1.5)
-                  ImGui.SetCursorPosY(ctx, cur_y + 1.5)
-                  ImGui.PushStyleColor(ctx, ImGui.Col_Text, main_shadow_u32)
-                  ImGui.Text(ctx, remainder)
-                  ImGui.PopStyleColor(ctx, 1)
-
-                  -- Remainder text
-                  ImGui.SetCursorPosX(ctx, x + pref_w)
-                  ImGui.SetCursorPosY(ctx, cur_y)
-                  ImGui.PushStyleColor(ctx, ImGui.Col_Text, main_text_u32)
-                  ImGui.Text(ctx, remainder)
-                  ImGui.PopStyleColor(ctx, 1)
+                  draw_overlay_text(ctx, ImGui, ov_dl, ov_wx, ov_wy, x + pref_w, cur_y, remainder, main_text_u32, main_shadow_u32, state, chosen_sz, main_alpha)
                 end
               else
-                -- Shadow
-                ImGui.SetCursorPosX(ctx, x + 1.5)
-                ImGui.SetCursorPosY(ctx, cur_y + 1.5)
-                ImGui.PushStyleColor(ctx, ImGui.Col_Text, main_shadow_u32)
-                ImGui.Text(ctx, line)
-                ImGui.PopStyleColor(ctx, 1)
-
-                -- Main Text
-                ImGui.SetCursorPosX(ctx, x)
-                ImGui.SetCursorPosY(ctx, cur_y)
-                ImGui.PushStyleColor(ctx, ImGui.Col_Text, main_text_u32)
-                ImGui.Text(ctx, line)
-                ImGui.PopStyleColor(ctx, 1)
+                draw_overlay_text(ctx, ImGui, ov_dl, ov_wx, ov_wy, x, cur_y, line, main_text_u32, main_shadow_u32, state, chosen_sz, main_alpha)
               end
             end
           end
@@ -987,15 +1029,18 @@ function overlay.draw(ctx, state, ImGui)
         end
 
         -- Ensure slot consumes exactly main_slot_h using SetCursorPosY
-        ImGui.SetCursorPosY(ctx, slot_start_y + main_slot_h)
+        local bar_area_start_y = slot_start_y + main_slot_h
+        ImGui.SetCursorPosY(ctx, bar_area_start_y)
 
         -- 3. TELEPROMPTER PROGRESS BAR (Positioned at constant Y below main_slot_h)
+        local after_bar_y = bar_area_start_y + 1.0
         if not state.overlay_hide_progress then
-          ImGui.Dummy(ctx, 1.0, 3.0)
           local bar_padding = 14.0
           local bar_w = math.max(20.0, win_w - bar_padding * 2)
           local bar_h = 3.5
-          local bar_screen_x, bar_screen_y = ImGui.GetCursorScreenPos(ctx)
+          local bar_local_y = bar_area_start_y + 3.0
+          local bar_screen_x = ov_wx + bar_padding
+          local bar_screen_y = ov_wy + bar_local_y
 
           local draw_list = ImGui.GetWindowDrawList(ctx)
           -- Background track
@@ -1023,25 +1068,29 @@ function overlay.draw(ctx, state, ImGui)
             ImGui.DrawList_AddRectFilled(draw_list, bar_screen_x, bar_screen_y, bar_screen_x + filled_w, bar_screen_y + bar_h, bar_col, 2.0)
           end
 
-          ImGui.Dummy(ctx, 1.0, bar_h + 3.0)
-        else
-          ImGui.Dummy(ctx, 1.0, 4.0)
+          -- Strictly 1px below the progress bar line (no extra Dummy / ItemSpacing padding)
+          after_bar_y = bar_local_y + bar_h + 1.0
         end
+        ImGui.SetCursorPosY(ctx, after_bar_y)
 
         -- 4. PREVIEW OF NEXT SUBTITLE (below progress bar)
         -- Uses grid layout matching main slot when in left position!
         if state.overlay_show_next_preview and preview_sub then
+          local dim_f = math.max(0.0, math.min(0.90, state.overlay_next_dim ~= nil and state.overlay_next_dim or 0.42))
+          local rgb_scale = 1.0 - dim_f * 0.24 -- 1.0 at 0% dim, ~0.90 at 42% dim
+          local vis_base = 1.0 - dim_f         -- 1.0 at 0% dim, 0.58 at 42% dim
+
           local is_prev_own = (#state.selected_actors == 0) or state.is_actor_selected(preview_sub.actor)
           local should_tint_prev = state.overlay_tint_lines and (not state.overlay_tint_only_filtered or is_prev_own)
-          local p_tr, p_tg, p_tb = tr * 0.9, tg * 0.9, tb * 0.9
+          local p_tr, p_tg, p_tb = tr * rgb_scale, tg * rgb_scale, tb * rgb_scale
           if should_tint_prev and preview_sub.actor ~= "NoActor" and state.actor_palette[preview_sub.actor] then
             local p = state.actor_palette[preview_sub.actor]
-            p_tr = (0.35 + p.r * 0.65) * 0.9
-            p_tg = (0.35 + p.g * 0.65) * 0.9
-            p_tb = (0.35 + p.b * 0.65) * 0.9
+            p_tr = (0.35 + p.r * 0.65) * rgb_scale
+            p_tg = (0.35 + p.g * 0.65) * rgb_scale
+            p_tb = (0.35 + p.b * 0.65) * rgb_scale
           end
 
-          local prev_alpha = is_gap and (ta * 0.42) or (ta * 0.58)
+          local prev_alpha = is_gap and (ta * vis_base * 0.724) or (ta * vis_base)
           local prev_text_u32 = ImGui.ColorConvertDouble4ToU32(p_tr, p_tg, p_tb, prev_alpha)
           local prev_shadow_u32 = ImGui.ColorConvertDouble4ToU32(0, 0, 0, prev_alpha * 0.85)
 
@@ -1055,8 +1104,11 @@ function overlay.draw(ctx, state, ImGui)
             ImGui.PopFont(ctx)
           end
 
+          -- Proportional vertical gap starting directly 1px below the progress bar line
+          local next_gap_ratio = math.max(0.0, math.min(2.0, state.overlay_next_gap_ratio or 0.0))
           local prev_slot_h = prev_base_line_step * 2.0
-          local prev_slot_start_y = ImGui.GetCursorPosY(ctx)
+          local prev_slot_start_y = after_bar_y + prev_base_line_step * next_gap_ratio
+          ImGui.SetCursorPosY(ctx, prev_slot_start_y)
           local clean_prev_text = parser.strip_invisible_unicode(preview_sub.text)
 
           local is_prev_left_grid = (state.overlay_actor_position == "left") and (state.overlay_actor_left_layout ~= "line") and show_actor_badge and preview_sub.actor ~= "NoActor"
@@ -1100,8 +1152,10 @@ function overlay.draw(ctx, state, ImGui)
               ctx, ImGui, clean_prev_text, prev_base_sz, prev_text_col_w, 2, prev_slot_h
             )
 
-            -- Vertical centering for actor in preview slot (centered over the 2-line slot)
-            local p_act_y = prev_slot_start_y + math.max(0.0, (prev_slot_h - prev_act_h) * 0.5)
+            -- Top-aligned directly below the progress bar + configured gap
+            local total_p_text_h = #prev_chosen_lines * prev_chosen_lh
+            local p_text_y_start = prev_slot_start_y
+            local p_act_y = prev_slot_start_y + math.max(0.0, (total_p_text_h - prev_act_h) * 0.5)
 
             local prev_f = get_overlay_font(ctx, ImGui, prev_chosen_sz)
             local p_f_pushed = false
@@ -1111,41 +1165,14 @@ function overlay.draw(ctx, state, ImGui)
             end
 
             -- Actor badge
-            ImGui.SetCursorPosX(ctx, p_act_x + 1.5)
-            ImGui.SetCursorPosY(ctx, p_act_y + 1.5)
-            ImGui.PushStyleColor(ctx, ImGui.Col_Text, prev_shadow_u32)
-            ImGui.Text(ctx, prev_actor_str)
-            ImGui.PopStyleColor(ctx, 1)
-
-            ImGui.SetCursorPosX(ctx, p_act_x)
-            ImGui.SetCursorPosY(ctx, p_act_y)
-            ImGui.PushStyleColor(ctx, ImGui.Col_Text, prev_act_col)
-            ImGui.Text(ctx, prev_actor_str)
-            ImGui.PopStyleColor(ctx, 1)
-
-            -- Text lines (1 line centered, 2 lines fill slot)
-            local total_p_text_h = #prev_chosen_lines * prev_chosen_lh
-            local p_text_y_start = prev_slot_start_y + math.max(0.0, (prev_slot_h - total_p_text_h) * 0.5)
+            draw_overlay_text(ctx, ImGui, ov_dl, ov_wx, ov_wy, p_act_x, p_act_y, prev_actor_str, prev_act_col, prev_shadow_u32, state, prev_chosen_sz, prev_alpha * 0.85)
 
             for idx, line in ipairs(prev_chosen_lines) do
               if #line > 0 then
                 -- Left-aligned within preview dialogue text block:
                 local line_x = p_text_col_x
                 local line_y = p_text_y_start + (idx - 1) * prev_chosen_lh
-
-                -- Shadow
-                ImGui.SetCursorPosX(ctx, line_x + 1.5)
-                ImGui.SetCursorPosY(ctx, line_y + 1.5)
-                ImGui.PushStyleColor(ctx, ImGui.Col_Text, prev_shadow_u32)
-                ImGui.Text(ctx, line)
-                ImGui.PopStyleColor(ctx, 1)
-
-                -- Text
-                ImGui.SetCursorPosX(ctx, line_x)
-                ImGui.SetCursorPosY(ctx, line_y)
-                ImGui.PushStyleColor(ctx, ImGui.Col_Text, prev_text_u32)
-                ImGui.Text(ctx, line)
-                ImGui.PopStyleColor(ctx, 1)
+                draw_overlay_text(ctx, ImGui, ov_dl, ov_wx, ov_wy, line_x, line_y, line, prev_text_u32, prev_shadow_u32, state, prev_chosen_sz, prev_alpha)
               end
             end
 
@@ -1173,9 +1200,8 @@ function overlay.draw(ctx, state, ImGui)
               ctx, ImGui, full_prev_text, prev_base_sz, avail_w, 2, prev_slot_h
             )
 
-            local total_prev_h = #prev_chosen_lines * prev_chosen_lh
-            local prev_y_offset = math.max(0.0, (prev_slot_h - total_prev_h) * 0.5)
-            local p_text_y_start = prev_slot_start_y + prev_y_offset
+            -- Top-aligned directly below the progress bar + configured gap
+            local p_text_y_start = prev_slot_start_y
 
             local p_font = get_overlay_font(ctx, ImGui, prev_chosen_sz)
             local p_font_pushed = false
@@ -1186,7 +1212,8 @@ function overlay.draw(ctx, state, ImGui)
 
             for idx, line in ipairs(prev_chosen_lines) do
               if #line > 0 then
-                local line_w, _ = ImGui.CalcTextSize(ctx, line)
+                local clean_for_w = parser.extract_stress_marks(line)
+                local line_w, _ = ImGui.CalcTextSize(ctx, clean_for_w)
                 local x = 14
                 if state.overlay_align == 1 then
                   x = math.max(12, (win_w - line_w) * 0.5)
@@ -1198,50 +1225,13 @@ function overlay.draw(ctx, state, ImGui)
                 if idx == 1 and #prefix > 0 and line:sub(1, #prefix) == prefix then
                   local pref_w, _ = ImGui.CalcTextSize(ctx, prefix)
                   local remainder = line:sub(#prefix + 1)
-
-                  -- Prefix shadow
-                  ImGui.SetCursorPosX(ctx, x + 1.5)
-                  ImGui.SetCursorPosY(ctx, cur_y + 1.5)
-                  ImGui.PushStyleColor(ctx, ImGui.Col_Text, prev_shadow_u32)
-                  ImGui.Text(ctx, prefix)
-                  ImGui.PopStyleColor(ctx, 1)
-
-                  -- Prefix text
-                  ImGui.SetCursorPosX(ctx, x)
-                  ImGui.SetCursorPosY(ctx, cur_y)
-                  ImGui.PushStyleColor(ctx, ImGui.Col_Text, prev_act_col)
-                  ImGui.Text(ctx, prefix)
-                  ImGui.PopStyleColor(ctx, 1)
+                  draw_overlay_text(ctx, ImGui, ov_dl, ov_wx, ov_wy, x, cur_y, prefix, prev_act_col, prev_shadow_u32, state, prev_chosen_sz, prev_alpha * 0.85)
 
                   if #remainder > 0 then
-                    -- Remainder shadow
-                    ImGui.SetCursorPosX(ctx, x + pref_w + 1.5)
-                    ImGui.SetCursorPosY(ctx, cur_y + 1.5)
-                    ImGui.PushStyleColor(ctx, ImGui.Col_Text, prev_shadow_u32)
-                    ImGui.Text(ctx, remainder)
-                    ImGui.PopStyleColor(ctx, 1)
-
-                    -- Remainder text
-                    ImGui.SetCursorPosX(ctx, x + pref_w)
-                    ImGui.SetCursorPosY(ctx, cur_y)
-                    ImGui.PushStyleColor(ctx, ImGui.Col_Text, prev_text_u32)
-                    ImGui.Text(ctx, remainder)
-                    ImGui.PopStyleColor(ctx, 1)
+                    draw_overlay_text(ctx, ImGui, ov_dl, ov_wx, ov_wy, x + pref_w, cur_y, remainder, prev_text_u32, prev_shadow_u32, state, prev_chosen_sz, prev_alpha)
                   end
                 else
-                  -- Shadow
-                  ImGui.SetCursorPosX(ctx, x + 1.5)
-                  ImGui.SetCursorPosY(ctx, cur_y + 1.5)
-                  ImGui.PushStyleColor(ctx, ImGui.Col_Text, prev_shadow_u32)
-                  ImGui.Text(ctx, line)
-                  ImGui.PopStyleColor(ctx, 1)
-
-                  -- Main Text
-                  ImGui.SetCursorPosX(ctx, x)
-                  ImGui.SetCursorPosY(ctx, cur_y)
-                  ImGui.PushStyleColor(ctx, ImGui.Col_Text, prev_text_u32)
-                  ImGui.Text(ctx, line)
-                  ImGui.PopStyleColor(ctx, 1)
+                  draw_overlay_text(ctx, ImGui, ov_dl, ov_wx, ov_wy, x, cur_y, line, prev_text_u32, prev_shadow_u32, state, prev_chosen_sz, prev_alpha)
                 end
               end
             end
